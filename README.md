@@ -1,8 +1,8 @@
-# Semantle Helper (Word2Vec)
+# Semantle Helper (Gensim Embeddings)
 
 Game URL: https://semantle.com/
 
-A Semantle-focused helper that uses one approach only: **word2vec vectors via `gensim`**.
+A Semantle-focused helper that uses one approach only: **static word embeddings via `gensim`**.
 
 ## Rank Convention Used Here
 
@@ -20,6 +20,9 @@ This helper follows the Semantle proximity direction you requested:
 - **Clue mode**: combine Semantle clues (`word:rank`) and rank likely targets.
 - **Play mode**: log guesses while playing and continuously suggest next guesses.
 - **Online learner (ML)**: updates after each input and blends learned target estimates with clue-based ranking.
+- **Negative-score repulsion**: very low/negative guesses actively push suggestions away from that direction.
+- **Suggestion quality layer**: applies soft quality priors and lemma-family dedupe for cleaner top guesses.
+- **Persistent invalid memory**: mark Semantle-rejected words once and keep them out of future suggestions.
 - **Auto-status input**: `<word> <score>` works even when Semantle shows no rank.
 - **Amend support**: correct typo/mistake in a recorded guess.
 - **Flexible suggestions**: `suggest` defaults to 5, `suggest n` returns `n`.
@@ -99,6 +102,10 @@ Then use commands in `play>`:
 - `random`: show 5 random words (default)
 - `random <n>`: show `n` random words
 - `list`: show recorded guesses in table format
+- `invalid <word>`: add word to persistent invalid-memory list
+- `valid <word>`: remove word from invalid-memory list
+- `invalids`: display current invalid-memory list
+- `clear-invalids yes`: clear the invalid-memory list
 - `remove <word>`: delete a recorded guess
 - `help`: show commands
 - `quit`: exit
@@ -132,9 +139,10 @@ These are converted into coarse rank constraints and combined with other clues.
 
 During play mode, each new guess is used as a training signal for a lightweight online model:
 
-- Numeric rank clues are treated as strong supervision.
-- Score-derived rank estimates are treated as medium supervision.
-- Status-only clues (`far/cold/tepid`) are treated as weak supervision.
+- Each guess gets one fused target from rank/score/status with reliability weighting.
+- Pairwise learning enforces ordering: hotter guesses should align more than colder guesses.
+- Very low/negative scores add explicit repulsion updates, so the model learns to move away.
+- Positive-vs-negative margin updates increase separation between promising and bad directions.
 
 On every `suggest` call, the helper blends:
 
@@ -142,6 +150,12 @@ On every `suggest` call, the helper blends:
 - online-learner similarity score
 
 The blend weight is confidence-based, so the model relies more on online learning as more inputs are recorded.
+
+After blending, a quality layer applies:
+
+- soft penalties for likely low-value forms (inflections/proper-like rare terms)
+- lemma-family dedupe so one family does not consume top slots
+- hard exclusion for user-marked invalid words
 
 ## CLI Options
 
@@ -160,8 +174,14 @@ The blend weight is confidence-based, so the model relies more on online learnin
 Clue/play mode caches candidate vectors in:
 
 - `semantle_candidates_<model>_<candidate_size>.npz`
+- `.semantle_cache/candidate_meta_<model>_<candidate_size>.npz`
+- `.semantle_cache/invalid_words.txt`
 
 This makes repeated runs much faster.
+
+For a full technical design and rollout plan, see:
+
+- `docs/IMPLEMENTATION_PLAN.md`
 
 ## Limitations
 

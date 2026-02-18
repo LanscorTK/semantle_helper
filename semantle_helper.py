@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Semantle helper using a single word2vec-based approach.
+"""Semantle helper using a single embedding-based approach.
 
 Features:
 - Neighbor mode: suggest words semantically close to a query.
@@ -10,6 +10,8 @@ Features:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,9 +25,10 @@ except ImportError:  # pragma: no cover - handled at runtime
     gensim_api = None
 
 try:
-    from wordfreq import top_n_list
+    from wordfreq import top_n_list, zipf_frequency
 except ImportError:  # pragma: no cover - handled at runtime
     top_n_list = None
+    zipf_frequency = None
 
 
 # -------------------- Defaults --------------------
@@ -40,6 +43,21 @@ ONLINE_LEARNER_RIDGE = 2.0
 ONLINE_RERANK_POOL = 250
 ONLINE_ML_MIN_WEIGHT = 0.15
 ONLINE_ML_MAX_WEIGHT = 0.70
+ONLINE_PAIR_GAP_MIN = 0.08
+ONLINE_MAX_PAIR_UPDATES = 1200
+ONLINE_PAIR_BASE_WEIGHT = 0.85
+ONLINE_NEGATIVE_REPEL_BASE = 0.90
+ONLINE_NEGATIVE_REPEL_MIN = 0.22
+ONLINE_NEGATIVE_MARGIN_WEIGHT = 0.80
+ONLINE_MAX_NEG_MARGIN_UPDATES = 800
+QUALITY_PRIOR_BLEND_BASE = 0.70
+QUALITY_PRIOR_BLEND_SPAN = 0.30
+QUALITY_INFLECTED_FACTOR = 0.82
+QUALITY_PROPER_LIKE_FACTOR = 0.70
+QUALITY_CACHE_SCHEMA = 1
+PLAY_SUGGESTION_POOL_BUFFER = 80
+CACHE_DIR_NAME = ".semantle_cache"
+INVALID_WORDS_FILE_NAME = "invalid_words.txt"
 
 
 # -------------------- Data structures --------------------
@@ -69,6 +87,25 @@ class GuessRecord:
     status: str | None = None
 
 
+@dataclass
+class OnlineObservation:
+    vec: np.ndarray
+    target: float
+    abs_weight: float
+    pair_weight: float
+    has_explicit_rank: bool
+    negativity: float
+
+
+@dataclass
+class CandidateQualityData:
+    lemmas: np.ndarray
+    is_inflected: np.ndarray
+    is_proper_like: np.ndarray
+    zipf_freq: np.ndarray
+    quality_prior: np.ndarray
+
+
 def display_rank_fields(record: GuessRecord) -> Tuple[str, str]:
     """Return display values for RANK/SCORE_RANK.
 
@@ -94,6 +131,7 @@ class OnlineTargetLearner:
         self.a_inv = (np.eye(self.dim, dtype=np.float32) / float(self.ridge_lambda)).astype(np.float32)
         self.b = np.zeros(self.dim, dtype=np.float32)
         self.update_count = 0
+        self.signal_mass = 0.0
 
     def partial_fit(self, x: np.ndarray, y: float, weight: float = 1.0) -> None:
         """One-step weighted recursive least-squares update."""
@@ -113,6 +151,7 @@ class OnlineTargetLearner:
         self.a_inv -= np.outer(ax, ax).astype(np.float32) / denom
         self.b += xw * yw
         self.update_count += 1
+        self.signal_mass += min(float(weight), 1.5)
 
     def target_vector(self) -> np.ndarray | None:
         z = self.a_inv @ self.b
@@ -122,10 +161,10 @@ class OnlineTargetLearner:
         return (z / norm).astype(np.float32)
 
     def confidence(self) -> float:
-        if self.update_count == 0:
+        if self.signal_mass <= 1e-9:
             return 0.0
 
-        sample_conf = 1.0 - float(np.exp(-self.update_count / 6.0))
+        sample_conf = 1.0 - float(np.exp(-self.signal_mass / 7.0))
         mean_var = float(np.trace(self.a_inv)) / float(self.dim)
         precision_conf = 1.0 / (1.0 + 8.0 * mean_var)
         return float(np.clip(0.65 * sample_conf + 0.35 * precision_conf, 0.0, 1.0))
@@ -147,6 +186,233 @@ def safe_name(text: str) -> str:
 
 def cache_file_for_candidates(model_name: str, candidate_size: int) -> Path:
     return Path(f"semantle_candidates_{safe_name(model_name)}_{candidate_size}.npz")
+
+
+def project_cache_dir() -> Path:
+    return Path(CACHE_DIR_NAME)
+
+
+def candidate_meta_cache_file(model_name: str, candidate_size: int) -> Path:
+    return project_cache_dir() / f"candidate_meta_{safe_name(model_name)}_{candidate_size}.npz"
+
+
+def invalid_words_file() -> Path:
+    return project_cache_dir() / INVALID_WORDS_FILE_NAME
+
+
+def ensure_project_cache_dir() -> Path:
+    cache_dir = project_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def load_invalid_words() -> set[str]:
+    path = invalid_words_file()
+    if not path.exists():
+        return set()
+
+    out: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        token = normalize_query(raw_line)
+        if not token or not is_clean_word(token):
+            continue
+        out.add(token)
+    return out
+
+
+def save_invalid_words(words: set[str]) -> None:
+    ensure_project_cache_dir()
+    path = invalid_words_file()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    cleaned = sorted(token for token in words if is_clean_word(token))
+    payload = "\n".join(cleaned)
+    if payload:
+        payload += "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def print_invalid_words(words: set[str]) -> None:
+    print("-" * 60)
+    if not words:
+        print("Invalid word list is empty.")
+        print("-" * 60)
+        return
+
+    print(f"Invalid words ({len(words)}):")
+    for idx, token in enumerate(sorted(words), start=1):
+        print(f"{idx:2d}. {token}")
+    print("-" * 60)
+
+
+def vocab_signature(vocab: Sequence[str]) -> str:
+    digest = hashlib.sha1()
+    for word in vocab:
+        digest.update(word.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def guess_base_forms(word: str) -> List[str]:
+    """Return ordered base-form candidates for a token."""
+    out: List[str] = []
+
+    if word.endswith("ies") and len(word) > 4:
+        out.append(word[:-3] + "y")
+    if word.endswith("es") and len(word) > 4:
+        out.append(word[:-2])
+        out.append(word[:-1])
+    if word.endswith("s") and len(word) > 3 and not word.endswith("ss"):
+        out.append(word[:-1])
+
+    if word.endswith("ing") and len(word) > 5:
+        stem = word[:-3]
+        out.append(stem)
+        out.append(stem + "e")
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            out.append(stem[:-1])
+
+    if word.endswith("ed") and len(word) > 4:
+        stem = word[:-2]
+        out.append(stem)
+        out.append(stem + "e")
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            out.append(stem[:-1])
+
+    uniq: List[str] = []
+    seen = {word}
+    for cand in out:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        uniq.append(cand)
+    return uniq
+
+
+def infer_candidate_lemma(word: str, vocab_set: set[str], model) -> str:
+    for cand in guess_base_forms(word):
+        if not is_clean_word(cand):
+            continue
+        if cand in vocab_set or resolve_gensim_token(cand, model) is not None:
+            return cand
+    return word
+
+
+def get_zipf_frequency(word: str) -> float:
+    if zipf_frequency is None:
+        return 3.5
+    try:
+        return float(zipf_frequency(word, "en"))
+    except Exception:
+        return 3.5
+
+
+def infer_proper_like(word: str, model, zipf: float) -> bool:
+    if word not in model.key_to_index and word.capitalize() in model.key_to_index:
+        return True
+    if zipf < 2.2 and len(word) >= 6:
+        return True
+    return False
+
+
+def compute_quality_prior(
+    is_inflected: bool,
+    is_proper_like: bool,
+    zipf: float,
+) -> float:
+    freq_scaled = float(np.clip((zipf - 2.6) / 3.0, 0.0, 1.0))
+    prior = 0.72 + 0.28 * freq_scaled
+    if is_inflected:
+        prior *= QUALITY_INFLECTED_FACTOR
+    if is_proper_like:
+        prior *= QUALITY_PROPER_LIKE_FACTOR
+    return float(np.clip(prior, 0.20, 1.0))
+
+
+def build_candidate_quality_data(
+    candidate_vocab: Sequence[str],
+    model,
+) -> CandidateQualityData:
+    vocab_set = set(candidate_vocab)
+    lemmas: List[str] = []
+    is_inflected: List[bool] = []
+    is_proper_like: List[bool] = []
+    zipf_values: List[float] = []
+    priors: List[float] = []
+
+    for word in candidate_vocab:
+        lemma = infer_candidate_lemma(word, vocab_set, model)
+        inflected = lemma != word
+        zipf = get_zipf_frequency(word)
+        proper_like = infer_proper_like(word, model, zipf)
+        quality_prior = compute_quality_prior(
+            is_inflected=inflected,
+            is_proper_like=proper_like,
+            zipf=zipf,
+        )
+
+        lemmas.append(lemma)
+        is_inflected.append(inflected)
+        is_proper_like.append(proper_like)
+        zipf_values.append(zipf)
+        priors.append(quality_prior)
+
+    return CandidateQualityData(
+        lemmas=np.array(lemmas, dtype=object),
+        is_inflected=np.asarray(is_inflected, dtype=bool),
+        is_proper_like=np.asarray(is_proper_like, dtype=bool),
+        zipf_freq=np.asarray(zipf_values, dtype=np.float32),
+        quality_prior=np.asarray(priors, dtype=np.float32),
+    )
+
+
+def load_or_create_candidate_quality_data(
+    model,
+    model_name: str,
+    candidate_size: int,
+    candidate_vocab: Sequence[str],
+) -> CandidateQualityData:
+    ensure_project_cache_dir()
+    cache_file = candidate_meta_cache_file(model_name, candidate_size)
+    signature = vocab_signature(candidate_vocab)
+
+    if cache_file.exists():
+        try:
+            data = np.load(cache_file, allow_pickle=True, mmap_mode="r")
+            cached_model = data["model_name"].item()
+            cached_size = int(data["candidate_size"].item())
+            cached_signature = data["vocab_signature"].item()
+            cached_schema = int(data["schema_version"].item())
+            if (
+                cached_model == model_name
+                and cached_size == candidate_size
+                and cached_signature == signature
+                and cached_schema == QUALITY_CACHE_SCHEMA
+            ):
+                return CandidateQualityData(
+                    lemmas=np.asarray(data["lemmas"], dtype=object),
+                    is_inflected=np.asarray(data["is_inflected"], dtype=bool),
+                    is_proper_like=np.asarray(data["is_proper_like"], dtype=bool),
+                    zipf_freq=np.asarray(data["zipf_freq"], dtype=np.float32),
+                    quality_prior=np.asarray(data["quality_prior"], dtype=np.float32),
+                )
+        except Exception:
+            pass
+
+    built = build_candidate_quality_data(candidate_vocab, model)
+    np.savez_compressed(
+        cache_file,
+        schema_version=QUALITY_CACHE_SCHEMA,
+        model_name=model_name,
+        candidate_size=candidate_size,
+        vocab_signature=signature,
+        lemmas=built.lemmas,
+        is_inflected=built.is_inflected,
+        is_proper_like=built.is_proper_like,
+        zipf_freq=built.zipf_freq,
+        quality_prior=built.quality_prior,
+    )
+    return built
 
 
 def semantle_rank_to_internal(external_rank: int, max_internal_rank: int) -> int:
@@ -449,6 +715,58 @@ def status_to_unit_target(status: str) -> float:
     return 0.35  # tepid
 
 
+def negativity_strength_from_score(score: float, anchors: ScoreAnchors) -> float:
+    """Quantify how strongly a score indicates "move away from this direction"."""
+    s1 = float(anchors.top1000)
+    below_ranked_floor = max(0.0, s1 - float(score))
+    negative_bonus = max(0.0, -float(score))
+    scaled = (below_ranked_floor / 6.0) + (negative_bonus / 11.0)
+    return float(np.clip(1.0 - np.exp(-scaled), 0.0, 1.0))
+
+
+def build_online_observation_target(
+    record: GuessRecord,
+    anchors: ScoreAnchors,
+    max_external_rank: int,
+) -> Tuple[float, float, float, float]:
+    """Build one calibrated target per guess plus reliability weights.
+
+    Returns:
+        (target_value, absolute_weight, pairwise_weight, negativity_strength)
+    """
+    score_target = score_to_unit_target(record.score, anchors, max_external_rank)
+    denom = float(SEMANTLE_HOTTEST_RANK - SEMANTLE_WEAKEST_RANK)
+    heat = (float(record.provided_rank_external) - float(SEMANTLE_WEAKEST_RANK)) / max(denom, 1e-9)
+    heat = float(np.clip(heat, 0.0, 1.0))
+    neg_strength = negativity_strength_from_score(record.score, anchors)
+
+    if record.status is None:
+        rank_target = rank_to_unit_target(record.provided_rank_external)
+        disagreement = abs(record.provided_rank_external - record.score_rank_external) / max(denom, 1e-9)
+        agreement = 1.0 - float(np.clip(disagreement, 0.0, 1.0))
+
+        target = 0.78 * rank_target + 0.22 * score_target
+        abs_weight = (0.55 + 0.50 * heat + 0.55 * neg_strength) * (0.65 + 0.35 * agreement)
+        pair_weight = (0.65 + 0.55 * heat + 0.80 * neg_strength) * (0.65 + 0.35 * agreement)
+        return (
+            float(np.clip(target, -1.0, 1.0)),
+            float(abs_weight),
+            float(pair_weight),
+            float(neg_strength),
+        )
+
+    status_target = status_to_unit_target(record.status)
+    target = (0.58 * status_target + 0.42 * score_target) - (0.35 * neg_strength)
+    abs_weight = 0.35 + 0.30 * heat + 0.80 * neg_strength
+    pair_weight = 0.30 + 0.25 * heat + 0.90 * neg_strength
+    return (
+        float(np.clip(target, -1.0, 1.0)),
+        float(abs_weight),
+        float(pair_weight),
+        float(neg_strength),
+    )
+
+
 def minmax_normalize(values: np.ndarray) -> np.ndarray:
     """Normalize a 1D array into [0, 1] with flat-array protection."""
     if values.size == 0:
@@ -468,8 +786,14 @@ def build_online_target_vector(
     anchors: ScoreAnchors,
     max_external_rank: int,
 ) -> Tuple[np.ndarray | None, float]:
-    """Fit an online target estimator from current play-mode records."""
+    """Fit an online target estimator from current play-mode records.
+
+    Learning uses two signal types:
+    - Absolute clue targets per guess (score/rank/status fused once per guess).
+    - Pairwise preference constraints (hotter guesses should align more with target).
+    """
     learner = OnlineTargetLearner(dim=int(model.vector_size), ridge_lambda=ONLINE_LEARNER_RIDGE)
+    observations: List[OnlineObservation] = []
 
     for word, rec in records.items():
         token = resolve_gensim_token(word, model)
@@ -477,21 +801,107 @@ def build_online_target_vector(
             continue
 
         vec = unit_vector(model, token)
-        score_target = score_to_unit_target(rec.score, anchors, max_external_rank)
+        target, abs_weight, pair_weight, neg_strength = build_online_observation_target(
+            record=rec,
+            anchors=anchors,
+            max_external_rank=max_external_rank,
+        )
+        observations.append(
+            OnlineObservation(
+                vec=vec,
+                target=target,
+                abs_weight=abs_weight,
+                pair_weight=pair_weight,
+                has_explicit_rank=rec.status is None,
+                negativity=neg_strength,
+            )
+        )
+        learner.partial_fit(vec, target, weight=abs_weight)
 
-        if rec.status is None:
-            # Explicit numeric rank is strongest.
-            learner.partial_fit(vec, rank_to_unit_target(rec.provided_rank_external), weight=1.0)
-            learner.partial_fit(vec, score_target, weight=0.60)
-            if rec.score_rank_external != rec.provided_rank_external:
-                learner.partial_fit(vec, rank_to_unit_target(rec.score_rank_external), weight=0.45)
-        else:
-            # Status-only clues are weak and noisy.
-            learner.partial_fit(vec, status_to_unit_target(rec.status), weight=0.45)
-            learner.partial_fit(vec, rank_to_unit_target(rec.provided_rank_external), weight=0.25)
-            learner.partial_fit(vec, score_target, weight=0.20)
+    pair_updates = 0
+    pair_candidates: List[Tuple[float, float, int, int]] = []
+    n_obs = len(observations)
 
-    return learner.target_vector(), learner.confidence()
+    for i in range(n_obs):
+        oi = observations[i]
+        for j in range(i + 1, n_obs):
+            oj = observations[j]
+            gap = oi.target - oj.target
+            if abs(gap) < ONLINE_PAIR_GAP_MIN:
+                continue
+
+            if gap > 0.0:
+                hi_idx, lo_idx = i, j
+            else:
+                hi_idx, lo_idx = j, i
+                gap = -gap
+
+            hi = observations[hi_idx]
+            lo = observations[lo_idx]
+            reliability = float(np.sqrt(max(hi.pair_weight * lo.pair_weight, 1e-9)))
+            explicit_bonus = 1.10 if (hi.has_explicit_rank and lo.has_explicit_rank) else 1.0
+            pair_weight = ONLINE_PAIR_BASE_WEIGHT * reliability * explicit_bonus * float(gap)
+            pair_candidates.append((pair_weight, float(gap), hi_idx, lo_idx))
+
+    if len(pair_candidates) > ONLINE_MAX_PAIR_UPDATES:
+        pair_candidates.sort(key=lambda item: item[0], reverse=True)
+        pair_candidates = pair_candidates[:ONLINE_MAX_PAIR_UPDATES]
+
+    for pair_weight, gap, hi_idx, lo_idx in pair_candidates:
+        diff = observations[hi_idx].vec - observations[lo_idx].vec
+        delta_target = float(np.clip(0.50 * gap, 0.06, 1.0))
+        learner.partial_fit(diff, delta_target, weight=pair_weight)
+        pair_updates += 1
+
+    repel_updates = 0
+    for obs in observations:
+        if obs.negativity < ONLINE_NEGATIVE_REPEL_MIN:
+            continue
+        repel_weight = ONLINE_NEGATIVE_REPEL_BASE * (0.55 + 0.45 * obs.negativity) * obs.pair_weight
+        repel_target = float(np.clip(0.35 + 0.55 * obs.negativity, 0.18, 1.0))
+        learner.partial_fit(-obs.vec, repel_target, weight=repel_weight)
+        repel_updates += 1
+
+    margin_updates = 0
+    pos_indices = [i for i, obs in enumerate(observations) if obs.target > 0.22]
+    neg_indices = [i for i, obs in enumerate(observations) if obs.negativity >= ONLINE_NEGATIVE_REPEL_MIN]
+    margin_candidates: List[Tuple[float, float, int, int]] = []
+
+    for pos_idx in pos_indices:
+        pos = observations[pos_idx]
+        for neg_idx in neg_indices:
+            if pos_idx == neg_idx:
+                continue
+            neg = observations[neg_idx]
+            if neg.target >= pos.target:
+                continue
+
+            separation = float(np.clip(pos.target + neg.negativity, 0.0, 2.0))
+            weight = (
+                ONLINE_NEGATIVE_MARGIN_WEIGHT
+                * float(np.sqrt(max(pos.pair_weight * neg.pair_weight, 1e-9)))
+                * (0.70 + 0.30 * neg.negativity)
+                * (0.35 + 0.65 * separation / 2.0)
+            )
+            margin_candidates.append((weight, separation, pos_idx, neg_idx))
+
+    if len(margin_candidates) > ONLINE_MAX_NEG_MARGIN_UPDATES:
+        margin_candidates.sort(key=lambda item: item[0], reverse=True)
+        margin_candidates = margin_candidates[:ONLINE_MAX_NEG_MARGIN_UPDATES]
+
+    for margin_weight, separation, pos_idx, neg_idx in margin_candidates:
+        diff = observations[pos_idx].vec - observations[neg_idx].vec
+        margin_target = float(np.clip(0.18 + 0.55 * separation, 0.12, 1.0))
+        learner.partial_fit(diff, margin_target, weight=margin_weight)
+        margin_updates += 1
+
+    target_vec = learner.target_vector()
+    raw_conf = learner.confidence()
+    obs_conf = 1.0 - float(np.exp(-n_obs / 6.0))
+    relation_updates = pair_updates + repel_updates + margin_updates
+    pair_conf = 1.0 - float(np.exp(-relation_updates / 70.0))
+    confidence = float(np.clip(raw_conf * (0.75 * obs_conf + 0.25 * pair_conf), 0.0, 1.0))
+    return target_vec, confidence
 
 
 def parse_rank_or_status(token: str) -> int | str:
@@ -720,7 +1130,11 @@ def print_play_suggestions(
     max_external_rank: int,
     suggestion_count: int,
     use_online_ml: bool,
+    quality_data: CandidateQualityData | None = None,
+    invalid_words: set[str] | None = None,
 ) -> None:
+    invalid_words = invalid_words or set()
+
     if not records:
         print("-" * 60)
         print("No guesses recorded yet.")
@@ -745,14 +1159,14 @@ def print_play_suggestions(
         model=model,
         candidate_vocab=candidate_vocab,
         candidate_vectors=candidate_vectors,
-        topk=max(ONLINE_RERANK_POOL, suggestion_count + 20),
+        topk=max(ONLINE_RERANK_POOL, suggestion_count + PLAY_SUGGESTION_POOL_BUFFER),
     )
 
     if not baseline_results:
         print("No suggestions available with current clues.")
         return
 
-    pool = [item for item in baseline_results if item[0] not in records]
+    pool = [item for item in baseline_results if item[0] not in records and item[0] not in invalid_words]
     if not pool:
         print("No suggestions available with current clues.")
         return
@@ -763,6 +1177,7 @@ def print_play_suggestions(
     baseline_norm = minmax_normalize(baseline_raw)
     ml_weight = 0.0
     blended = baseline_norm.copy()
+    adjusted = blended.copy()
 
     if use_online_ml:
         online_vec, confidence = build_online_target_vector(
@@ -790,14 +1205,44 @@ def print_play_suggestions(
         print()
         print(f"Next {suggestion_count} suggested guesses (baseline only):")
 
-    order = np.argsort(-blended)
-    shown = 0
+    lemma_keys = words
+    if quality_data is not None:
+        vocab_idx = {word: idx for idx, word in enumerate(candidate_vocab)}
+        candidate_indices = np.array([vocab_idx[word] for word in words], dtype=np.int32)
+        priors = quality_data.quality_prior[candidate_indices]
+        adjusted = (blended * (QUALITY_PRIOR_BLEND_BASE + QUALITY_PRIOR_BLEND_SPAN * priors)).astype(np.float32)
+        lemma_keys = [str(quality_data.lemmas[idx]) for idx in candidate_indices]
+
+    order = np.argsort(-adjusted)
+    selected: List[int] = []
+    seen_lemmas: set[str] = set()
     for idx in order:
-        word = words[idx]
+        lemma = lemma_keys[int(idx)]
+        if lemma in seen_lemmas:
+            continue
+        selected.append(int(idx))
+        seen_lemmas.add(lemma)
+        if len(selected) >= suggestion_count:
+            break
+
+    if len(selected) < suggestion_count:
+        used = set(selected)
+        for idx in order:
+            i = int(idx)
+            if i in used:
+                continue
+            selected.append(i)
+            used.add(i)
+            if len(selected) >= suggestion_count:
+                break
+
+    shown = 0
+    for idx in selected:
+        word = words[int(idx)]
         shown += 1
         print(
-            f"{shown:2d}. {word:18s} score={float(blended[idx]):.4f} "
-            f"avg_rank_error={avg_errs[idx]:.1f}"
+            f"{shown:2d}. {word:18s} score={float(adjusted[idx]):.4f} "
+            f"avg_rank_error={avg_errs[int(idx)]:.1f}"
         )
         if shown >= suggestion_count:
             break
@@ -810,15 +1255,18 @@ def print_random_words(
     candidate_vocab: Sequence[str],
     records: Dict[str, GuessRecord],
     suggestion_count: int,
+    invalid_words: set[str] | None = None,
 ) -> None:
     """Print random candidate words for exploration during play mode."""
+    invalid_words = invalid_words or set()
+
     if suggestion_count <= 0:
         print("-" * 60)
         print("Random count must be > 0.")
         print("-" * 60)
         return
 
-    available = [word for word in candidate_vocab if word not in records]
+    available = [word for word in candidate_vocab if word not in records and word not in invalid_words]
     if not available:
         print("-" * 60)
         print("No random words available (all candidates already recorded).")
@@ -949,6 +1397,13 @@ def run_play_mode(
         model_name=model_name,
         candidate_size=candidate_size,
     )
+    quality_data = load_or_create_candidate_quality_data(
+        model=model,
+        model_name=model_name,
+        candidate_size=candidate_size,
+        candidate_vocab=candidate_vocab,
+    )
+    invalid_words = load_invalid_words()
 
     max_external_rank = SEMANTLE_HOTTEST_RANK
     records: Dict[str, GuessRecord] = {}
@@ -957,7 +1412,8 @@ def run_play_mode(
     print("=" * 60)
     print(
         "Enter guesses as: <word> <score> (auto status) or <word> <score> <rank>. "
-        "Commands: suggest, random, list, amend <old> <new> <score> [rank], remove <word>, help, quit"
+        "Commands: suggest, random, list, invalid <word>, valid <word>, invalids, "
+        "amend <old> <new> <score> [rank], remove <word>, help, quit"
     )
     print("Auto status rules when no rank is shown: far(score < 0), cold(0 < score < 20), tepid(score > 20)")
     print("Type a single word to see its top 10 similar words.")
@@ -965,6 +1421,7 @@ def run_play_mode(
     print(
         "Ranking note: higher rank means closer; rank 999 is hottest non-answer, rank 1 is the edge of top-1000."
     )
+    print(f"Invalid-word memory: {len(invalid_words)} entries loaded.")
     print(f"Online learner: {'enabled' if use_online_ml else 'disabled'}\n")
     print("=" * 60)
     
@@ -991,8 +1448,86 @@ def run_play_mode(
             print("- suggest [n]                      show clue+online-ml suggestions (default 5)")
             print("- random [n]                       show random words (default 5)")
             print("- list                             show recorded guesses")
+            print("- invalid <word>                   add word to persistent game-invalid list")
+            print("- valid <word>                     remove word from game-invalid list")
+            print("- invalids                         show current game-invalid list")
+            print("- clear-invalids yes               clear game-invalid list")
             print("- remove <word>                    remove a recorded guess")
             print("- quit                             exit play mode")
+            print("-" * 60)
+            continue
+
+        if lower == "invalids":
+            print_invalid_words(invalid_words)
+            continue
+
+        if lower.startswith("invalid "):
+            parts = raw.split()
+            if len(parts) != 2:
+                print("-" * 60)
+                print("Usage: invalid <word>")
+                print("-" * 60)
+                continue
+
+            candidate = normalize_query(parts[1])
+            if not is_clean_word(candidate):
+                print("-" * 60)
+                print("Invalid word format. Use alphabetic words only.")
+                print("-" * 60)
+                continue
+
+            if candidate in invalid_words:
+                print("-" * 60)
+                print(f"'{candidate}' is already in invalid-word memory.")
+                print("-" * 60)
+                continue
+
+            invalid_words.add(candidate)
+            save_invalid_words(invalid_words)
+            print("-" * 60)
+            print(f"Added '{candidate}' to invalid-word memory.")
+            print("-" * 60)
+            continue
+
+        if lower.startswith("valid "):
+            parts = raw.split()
+            if len(parts) != 2:
+                print("-" * 60)
+                print("Usage: valid <word>")
+                print("-" * 60)
+                continue
+
+            candidate = normalize_query(parts[1])
+            if not is_clean_word(candidate):
+                print("-" * 60)
+                print("Invalid word format. Use alphabetic words only.")
+                print("-" * 60)
+                continue
+
+            if candidate not in invalid_words:
+                print("-" * 60)
+                print(f"'{candidate}' is not in invalid-word memory.")
+                print("-" * 60)
+                continue
+
+            invalid_words.remove(candidate)
+            save_invalid_words(invalid_words)
+            print("-" * 60)
+            print(f"Removed '{candidate}' from invalid-word memory.")
+            print("-" * 60)
+            continue
+
+        if lower == "clear-invalids":
+            print("-" * 60)
+            print("Usage: clear-invalids yes")
+            print("-" * 60)
+            continue
+
+        if lower == "clear-invalids yes":
+            invalid_words.clear()
+            save_invalid_words(invalid_words)
+            print("-" * 60)
+            print("Cleared invalid-word memory.")
             print("-" * 60)
             continue
 
@@ -1028,6 +1563,8 @@ def run_play_mode(
                 max_external_rank=max_external_rank,
                 suggestion_count=suggest_n,
                 use_online_ml=use_online_ml,
+                quality_data=quality_data,
+                invalid_words=invalid_words,
             )
             continue
 
@@ -1058,6 +1595,7 @@ def run_play_mode(
                 candidate_vocab=candidate_vocab,
                 records=records,
                 suggestion_count=random_n,
+                invalid_words=invalid_words,
             )
             continue
 
@@ -1144,6 +1682,10 @@ def run_play_mode(
 
             del records[old_word]
             records[new_word] = new_record
+            if new_word in invalid_words:
+                print("-" * 60)
+                print(f"Note: '{new_word}' is in invalid-word memory. Use 'valid {new_word}' if this guess is valid.")
+                print("-" * 60)
 
             rank_display, score_rank_display = display_rank_fields(new_record)
             print("-" * 60)
@@ -1163,6 +1705,8 @@ def run_play_mode(
                 max_external_rank=max_external_rank,
                 suggestion_count=suggestion_count,
                 use_online_ml=use_online_ml,
+                quality_data=quality_data,
+                invalid_words=invalid_words,
             )
             continue
 
@@ -1215,6 +1759,10 @@ def run_play_mode(
             )
 
             records[word] = record
+            if word in invalid_words:
+                print("-" * 60)
+                print(f"Note: '{word}' is in invalid-word memory. Use 'valid {word}' if this guess is valid.")
+                print("-" * 60)
             rank_display, score_rank_display = display_rank_fields(record)
             print("-" * 60)
             print(
@@ -1231,6 +1779,8 @@ def run_play_mode(
                 max_external_rank=max_external_rank,
                 suggestion_count=suggestion_count,
                 use_online_ml=use_online_ml,
+                quality_data=quality_data,
+                invalid_words=invalid_words,
             )
             continue
 
@@ -1273,6 +1823,10 @@ def run_play_mode(
             continue
 
         records[word] = record
+        if word in invalid_words:
+            print("-" * 60)
+            print(f"Note: '{word}' is in invalid-word memory. Use 'valid {word}' if this guess is valid.")
+            print("-" * 60)
 
         rank_display, score_rank_display = display_rank_fields(record)
         status_suffix = f" status={record.status}" if record.status else ""
@@ -1292,13 +1846,15 @@ def run_play_mode(
             max_external_rank=max_external_rank,
             suggestion_count=suggestion_count,
             use_online_ml=use_online_ml,
+            quality_data=quality_data,
+            invalid_words=invalid_words,
         )
 
 
 # -------------------- Argument parsing --------------------
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Semantle helper with a single word2vec-based approach."
+        description="Semantle helper with a single embedding-based approach."
     )
     parser.add_argument("--word", type=str, help="Query word for neighbor suggestions.")
     parser.add_argument("--topk", type=int, default=DEFAULT_TOPK, help="How many results to return.")
@@ -1350,7 +1906,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=DEFAULT_GENSIM_MODEL,
         help=(
-            "gensim model name. Default uses word2vec Google News vectors. "
+            "gensim model name. Default uses word2vec-google-news-300 vectors. "
             "For a smaller model use glove-wiki-gigaword-300."
         ),
     )
