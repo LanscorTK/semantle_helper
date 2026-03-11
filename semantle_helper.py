@@ -30,6 +30,8 @@ except ImportError:  # pragma: no cover - handled at runtime
     top_n_list = None
     zipf_frequency = None
 
+from online_learner import OnlineObservation, OnlineTargetLearner
+
 
 # -------------------- Defaults --------------------
 DEFAULT_GENSIM_MODEL = "word2vec-google-news-300"
@@ -39,19 +41,31 @@ DEFAULT_PLAY_SUGGESTIONS = 5
 STATUS_LABELS = {"cold", "tepid", "far"}
 SEMANTLE_WEAKEST_RANK = 1
 SEMANTLE_HOTTEST_RANK = 999
-ONLINE_LEARNER_RIDGE = 2.0
-ONLINE_RERANK_POOL = 250
-ONLINE_ML_MIN_WEIGHT = 0.15
-ONLINE_ML_MAX_WEIGHT = 0.70
-ONLINE_PAIR_GAP_MIN = 0.08
-ONLINE_MAX_PAIR_UPDATES = 1200
-ONLINE_PAIR_BASE_WEIGHT = 0.85
-ONLINE_NEGATIVE_REPEL_BASE = 0.90
-ONLINE_NEGATIVE_REPEL_MIN = 0.22
-ONLINE_NEGATIVE_MARGIN_WEIGHT = 0.80
-ONLINE_MAX_NEG_MARGIN_UPDATES = 800
-QUALITY_PRIOR_BLEND_BASE = 0.70
-QUALITY_PRIOR_BLEND_SPAN = 0.30
+# Online ridge regression learner hyperparameters.
+ONLINE_LEARNER_RIDGE = 2.0                # L2 regularization for RLS updates
+ONLINE_RERANK_POOL = 250                  # Candidate pool size for ML reranking
+ONLINE_ML_MIN_WEIGHT = 0.15              # Min blend weight for ML vs baseline
+ONLINE_ML_MAX_WEIGHT = 0.70              # Max blend weight for ML vs baseline
+ONLINE_PAIR_GAP_MIN = 0.08              # Min target gap to form a pairwise constraint
+ONLINE_MAX_PAIR_UPDATES = 1200           # Cap on pairwise update count (O(n^2) mitigation)
+ONLINE_PAIR_BASE_WEIGHT = 0.85          # Base reliability for pairwise learning
+ONLINE_NEGATIVE_REPEL_BASE = 0.90       # Base weight for "move away" updates
+ONLINE_NEGATIVE_REPEL_MIN = 0.22        # Min negativity to trigger repulsion
+ONLINE_NEGATIVE_MARGIN_WEIGHT = 0.80    # Weight for positive-vs-negative margin updates
+ONLINE_MAX_NEG_MARGIN_UPDATES = 800     # Cap on margin update count
+# Margin threshold: observations above this target are treated as "positive" for
+# margin learning. Set to -0.10 (not 0.22) so cold/far guesses can still form
+# preferences ("cold is less bad than far").
+ONLINE_MARGIN_POS_THRESHOLD = -0.10
+# Observation target blending weights. Rank is more reliable than score because
+# Semantle's score scale varies daily while rank is always 1-999.
+ONLINE_RANKED_RANK_WEIGHT = 0.78        # Weight for rank-derived target (ranked guesses)
+ONLINE_RANKED_SCORE_WEIGHT = 0.22       # Weight for score-derived target (ranked guesses)
+ONLINE_STATUS_STATUS_WEIGHT = 0.58      # Weight for status-derived target (unranked guesses)
+ONLINE_STATUS_SCORE_WEIGHT = 0.42       # Weight for score-derived target (unranked guesses)
+QUALITY_PRIOR_BLEND_BASE = 0.70       # (legacy, kept for reference)
+QUALITY_PRIOR_BLEND_SPAN = 0.30       # (legacy, kept for reference)
+QUALITY_PRIOR_LOGIT_STRENGTH = 1.2    # Log-odds shift per unit prior deviation from 0.5
 QUALITY_INFLECTED_FACTOR = 0.82
 QUALITY_PROPER_LIKE_FACTOR = 0.70
 QUALITY_CACHE_SCHEMA = 1
@@ -88,16 +102,6 @@ class GuessRecord:
 
 
 @dataclass
-class OnlineObservation:
-    vec: np.ndarray
-    target: float
-    abs_weight: float
-    pair_weight: float
-    has_explicit_rank: bool
-    negativity: float
-
-
-@dataclass
 class CandidateQualityData:
     lemmas: np.ndarray
     is_inflected: np.ndarray
@@ -115,59 +119,6 @@ def display_rank_fields(record: GuessRecord) -> Tuple[str, str]:
     if record.status is not None:
         return "", ""
     return str(record.provided_rank_external), str(record.score_rank_external)
-
-
-@dataclass
-class OnlineTargetLearner:
-    """Lightweight online ridge learner for a latent target vector."""
-
-    dim: int
-    ridge_lambda: float = ONLINE_LEARNER_RIDGE
-
-    def __post_init__(self) -> None:
-        self.reset()
-
-    def reset(self) -> None:
-        self.a_inv = (np.eye(self.dim, dtype=np.float32) / float(self.ridge_lambda)).astype(np.float32)
-        self.b = np.zeros(self.dim, dtype=np.float32)
-        self.update_count = 0
-        self.signal_mass = 0.0
-
-    def partial_fit(self, x: np.ndarray, y: float, weight: float = 1.0) -> None:
-        """One-step weighted recursive least-squares update."""
-        if weight <= 0:
-            return
-
-        x = np.asarray(x, dtype=np.float32)
-        scale = float(np.sqrt(weight))
-        xw = x * scale
-        yw = float(y) * scale
-
-        ax = self.a_inv @ xw
-        denom = float(1.0 + xw @ ax)
-        if denom <= 1e-9:
-            return
-
-        self.a_inv -= np.outer(ax, ax).astype(np.float32) / denom
-        self.b += xw * yw
-        self.update_count += 1
-        self.signal_mass += min(float(weight), 1.5)
-
-    def target_vector(self) -> np.ndarray | None:
-        z = self.a_inv @ self.b
-        norm = float(np.linalg.norm(z))
-        if norm <= 1e-9:
-            return None
-        return (z / norm).astype(np.float32)
-
-    def confidence(self) -> float:
-        if self.signal_mass <= 1e-9:
-            return 0.0
-
-        sample_conf = 1.0 - float(np.exp(-self.signal_mass / 7.0))
-        mean_var = float(np.trace(self.a_inv)) / float(self.dim)
-        precision_conf = 1.0 / (1.0 + 8.0 * mean_var)
-        return float(np.clip(0.65 * sample_conf + 0.35 * precision_conf, 0.0, 1.0))
 
 
 # -------------------- Basic helpers --------------------
@@ -303,7 +254,7 @@ def get_zipf_frequency(word: str) -> float:
         return 3.5
     try:
         return float(zipf_frequency(word, "en"))
-    except Exception:
+    except (ValueError, TypeError):
         return 3.5
 
 
@@ -396,8 +347,9 @@ def load_or_create_candidate_quality_data(
                     zipf_freq=np.asarray(data["zipf_freq"], dtype=np.float32),
                     quality_prior=np.asarray(data["quality_prior"], dtype=np.float32),
                 )
-        except Exception:
-            pass
+        except (OSError, KeyError, ValueError) as exc:
+            import warnings
+            warnings.warn(f"Rebuilding quality cache: {exc}")
 
     built = build_candidate_quality_data(candidate_vocab, model)
     np.savez_compressed(
@@ -458,7 +410,7 @@ def resolve_gensim_token(query: str, model) -> str | None:
 def unit_vector(model, token: str) -> np.ndarray:
     """Fetch and L2-normalize a token vector."""
     vec = np.asarray(model.get_vector(token), dtype=np.float32)
-    return vec / (np.linalg.norm(vec) + 1e-12)
+    return vec / (np.linalg.norm(vec) + 1e-9)
 
 
 def build_vocab_from_wordfreq(size: int, multiplier: int = 3) -> List[str]:
@@ -613,10 +565,18 @@ def parse_clues(clue_args: Sequence[str]) -> List[Tuple[str, int]]:
 
 # -------------------- Play mode score mapping --------------------
 def validate_score_anchors(anchors: ScoreAnchors) -> None:
-    """Require strict score ordering: rank999 > rank990 > rank1."""
+    """Require strict score ordering and reasonable ranges."""
     if not (anchors.top2 > anchors.top10 > anchors.top1000):
         raise ValueError(
             "Score anchors must satisfy: rank999_score > rank990_score > rank1_score"
+        )
+    if anchors.top2 > 99.0:
+        raise ValueError(
+            "rank999 score seems too high (>99); did you enter the answer score (100)?"
+        )
+    if (anchors.top2 - anchors.top1000) < 5.0:
+        raise ValueError(
+            "Score range too narrow (<5 between rank999 and rank1); check your anchor values"
         )
 
 
@@ -663,7 +623,8 @@ def estimate_rank_from_score(score: float, anchors: ScoreAnchors, max_external_r
     - rank 990: 10th-hottest non-answer word
     - rank 1: weakest word still inside Semantle's top-1000 list
     """
-    log1 = float(np.log(1.0))
+    # Log-space interpolation: rank positions 1, 10, 999 map to log(1)=0, log(10), log(999).
+    log1 = 0.0
     log10 = float(np.log(10.0))
     log999 = float(np.log(999.0))
 
@@ -745,7 +706,10 @@ def build_online_observation_target(
         disagreement = abs(record.provided_rank_external - record.score_rank_external) / max(denom, 1e-9)
         agreement = 1.0 - float(np.clip(disagreement, 0.0, 1.0))
 
-        target = 0.78 * rank_target + 0.22 * score_target
+        target = ONLINE_RANKED_RANK_WEIGHT * rank_target + ONLINE_RANKED_SCORE_WEIGHT * score_target
+        # Absolute weight: base 0.55, boosted by hotness (informative guesses) and negativity
+        # (strong directional signals). Scaled by rank/score agreement (more trustworthy when
+        # the rank and score-inferred rank agree).
         abs_weight = (0.55 + 0.50 * heat + 0.55 * neg_strength) * (0.65 + 0.35 * agreement)
         pair_weight = (0.65 + 0.55 * heat + 0.80 * neg_strength) * (0.65 + 0.35 * agreement)
         return (
@@ -755,10 +719,13 @@ def build_online_observation_target(
             float(neg_strength),
         )
 
+    # Status-based guesses (no explicit rank). Lower base weights because status is coarser.
+    # Negativity boosts weight (strong directional signal) but does NOT shift the target —
+    # the target already reflects negativity via status_to_unit_target and score_to_unit_target.
     status_target = status_to_unit_target(record.status)
-    target = (0.58 * status_target + 0.42 * score_target) - (0.35 * neg_strength)
-    abs_weight = 0.35 + 0.30 * heat + 0.80 * neg_strength
-    pair_weight = 0.30 + 0.25 * heat + 0.90 * neg_strength
+    target = ONLINE_STATUS_STATUS_WEIGHT * status_target + ONLINE_STATUS_SCORE_WEIGHT * score_target
+    abs_weight = 0.35 + 0.30 * heat + 0.95 * neg_strength
+    pair_weight = 0.30 + 0.25 * heat + 1.05 * neg_strength
     return (
         float(np.clip(target, -1.0, 1.0)),
         float(abs_weight),
@@ -780,19 +747,42 @@ def minmax_normalize(values: np.ndarray) -> np.ndarray:
     return ((values - lo) / (hi - lo)).astype(np.float32)
 
 
+def zscore_sigmoid_normalize(values: np.ndarray) -> np.ndarray:
+    """Z-score normalize then squash through sigmoid to (0, 1).
+
+    Unlike minmax, this preserves relative magnitude: a clear leader
+    (0.95, 0.50, 0.30) keeps a wider gap than an uncertain ranking
+    (0.55, 0.50, 0.45).
+    """
+    if values.size == 0:
+        return values.astype(np.float32)
+
+    mean = float(np.mean(values))
+    std = max(float(np.std(values)), 1e-9)
+    z = (values - mean) / std
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
 def build_online_target_vector(
     records: Dict[str, GuessRecord],
     model,
     anchors: ScoreAnchors,
     max_external_rank: int,
-) -> Tuple[np.ndarray | None, float]:
+) -> Tuple[np.ndarray | None, float, OnlineTargetLearner]:
     """Fit an online target estimator from current play-mode records.
+
+    Returns (target_vector, confidence, learner). The learner is returned so
+    callers can extract posterior uncertainty via candidate_uncertainties().
 
     Learning uses two signal types:
     - Absolute clue targets per guess (score/rank/status fused once per guess).
     - Pairwise preference constraints (hotter guesses should align more with target).
     """
-    learner = OnlineTargetLearner(dim=int(model.vector_size), ridge_lambda=ONLINE_LEARNER_RIDGE)
+    # Adaptive regularization: strong prior early (few observations), loose late (many).
+    # Schedule: lambda ≈ 6.0 (0 obs) → 2.0 (8 obs) → 0.5 (30+ obs).
+    n_records = len(records)
+    ridge = max(0.3, 6.0 / (1.0 + 0.5 * n_records))
+    learner = OnlineTargetLearner(dim=int(model.vector_size), ridge_lambda=ridge)
     observations: List[OnlineObservation] = []
 
     for word, rec in records.items():
@@ -839,7 +829,12 @@ def build_online_target_vector(
             hi = observations[hi_idx]
             lo = observations[lo_idx]
             reliability = float(np.sqrt(max(hi.pair_weight * lo.pair_weight, 1e-9)))
-            explicit_bonus = 1.10 if (hi.has_explicit_rank and lo.has_explicit_rank) else 1.0
+            if hi.has_explicit_rank and lo.has_explicit_rank:
+                explicit_bonus = 1.50
+            elif hi.has_explicit_rank or lo.has_explicit_rank:
+                explicit_bonus = 1.20
+            else:
+                explicit_bonus = 1.0
             pair_weight = ONLINE_PAIR_BASE_WEIGHT * reliability * explicit_bonus * float(gap)
             pair_candidates.append((pair_weight, float(gap), hi_idx, lo_idx))
 
@@ -853,17 +848,35 @@ def build_online_target_vector(
         learner.partial_fit(diff, delta_target, weight=pair_weight)
         pair_updates += 1
 
+    # When no observation has a positive target, repulsion alone causes oscillation.
+    # Scale repel weight down and add a weak centroid seed toward the least-negative guess.
+    n_positive = sum(1 for obs in observations if obs.target > 0.0)
+    repel_scale = 1.0 if n_positive > 0 else 0.50
+
     repel_updates = 0
     for obs in observations:
         if obs.negativity < ONLINE_NEGATIVE_REPEL_MIN:
             continue
-        repel_weight = ONLINE_NEGATIVE_REPEL_BASE * (0.55 + 0.45 * obs.negativity) * obs.pair_weight
+        repel_weight = ONLINE_NEGATIVE_REPEL_BASE * (0.55 + 0.45 * obs.negativity) * obs.pair_weight * repel_scale
         repel_target = float(np.clip(0.35 + 0.55 * obs.negativity, 0.18, 1.0))
         learner.partial_fit(-obs.vec, repel_target, weight=repel_weight)
         repel_updates += 1
 
+    # Centroid seed: when all observations are negative, use the least-negative guesses
+    # as a weak positive signal to give the learner a starting direction.
+    if n_positive == 0 and observations:
+        sorted_obs = sorted(observations, key=lambda o: o.target, reverse=True)
+        top_k = sorted_obs[:max(1, len(sorted_obs) // 2)]
+        centroid = np.mean([o.vec for o in top_k], axis=0).astype(np.float32)
+        c_norm = float(np.linalg.norm(centroid))
+        if c_norm > 1e-9:
+            centroid /= c_norm
+            learner.partial_fit(centroid, 0.20, weight=0.20)
+
     margin_updates = 0
-    pos_indices = [i for i, obs in enumerate(observations) if obs.target > 0.22]
+    # Lower threshold from 0.22 to -0.10 so the learner can form preferences
+    # among cold/far guesses ("this cold guess is less bad than that far guess").
+    pos_indices = [i for i, obs in enumerate(observations) if obs.target > ONLINE_MARGIN_POS_THRESHOLD]
     neg_indices = [i for i, obs in enumerate(observations) if obs.negativity >= ONLINE_NEGATIVE_REPEL_MIN]
     margin_candidates: List[Tuple[float, float, int, int]] = []
 
@@ -901,7 +914,7 @@ def build_online_target_vector(
     relation_updates = pair_updates + repel_updates + margin_updates
     pair_conf = 1.0 - float(np.exp(-relation_updates / 70.0))
     confidence = float(np.clip(raw_conf * (0.75 * obs_conf + 0.25 * pair_conf), 0.0, 1.0))
-    return target_vec, confidence
+    return target_vec, confidence, learner
 
 
 def parse_rank_or_status(token: str) -> int | str:
@@ -921,28 +934,33 @@ def infer_rank_from_status(
     score_rank_external: int,
     max_external_rank: int,
 ) -> int:
-    """Convert status (cold/tepid/far) into a coarse external rank constraint.
+    """Convert status (cold/tepid/far) into an external rank estimate.
+
+    Uses score_rank_external (from score anchor interpolation) as the primary
+    signal, clamped by plausible bounds for each status label. This is tighter
+    than mapping status to a fixed wide range.
 
     Higher rank means semantically hotter.
     """
     status = normalize_query(status)
 
     if status == "tepid":
-        # Tepid is usually closer than cold/far but still coarse.
-        base_rank = max(140, min(score_rank_external, 420))
+        # Tepid: relatively close but outside explicit ranking.
+        lo, hi = 80, 500
         if score <= 20:
             print("Note: status 'tepid' is usually above ~20 score, but accepted.")
     elif status == "cold":
-        # Cold is weaker than tepid.
-        base_rank = max(40, min(score_rank_external, 220))
+        # Cold: weak positive or near-zero signal.
+        lo, hi = 1, 250
         if score < 0:
             print("Note: status 'cold' is usually non-negative, but accepted.")
     else:  # far
-        # Far is very weak signal and typically negative.
-        base_rank = max(1, min(score_rank_external, 80))
+        # Far: very weak, typically negative.
+        lo, hi = 1, 100
         if score >= 0:
             print("Note: status 'far' is usually negative, but accepted.")
 
+    base_rank = int(np.clip(score_rank_external, lo, hi))
     max_rank = min(max_external_rank, SEMANTLE_HOTTEST_RANK)
     return int(np.clip(base_rank, SEMANTLE_WEAKEST_RANK, max_rank))
 
@@ -998,7 +1016,7 @@ def build_clue_data(
         # Convert observed internal rank to the similarity value at that rank.
         desc_index = min(max(observed_rank_internal, 1), n - 1)
         kth = n - 1 - desc_index
-        target_sim = float(np.partition(sims.copy(), kth)[kth])
+        target_sim = float(np.partition(sims, kth)[kth])
 
         # Hotter clues (smaller internal ranks) get larger influence in total loss.
         weight = (1.0 / np.log2(observed_rank_internal + 2.0)) * float(clue_strength)
@@ -1018,6 +1036,26 @@ def build_clue_data(
     return clue_data
 
 
+def rank_space_loss(
+    sims: np.ndarray,
+    sorted_sims: np.ndarray,
+    target_rank_internal: int,
+    n: int,
+) -> np.ndarray:
+    """Compute per-candidate loss in log-rank space.
+
+    Instead of measuring similarity error (which has non-uniform rank density),
+    this converts each candidate's similarity to a rank and measures log-rank
+    distance from the target rank. This makes the loss proportional to rank
+    error regardless of where candidates sit in the similarity distribution.
+    """
+    candidate_ranks = n - np.searchsorted(sorted_sims, sims, side='left')
+    candidate_ranks = np.clip(candidate_ranks, 1, n)
+    log_pred = np.log1p(candidate_ranks.astype(np.float32))
+    log_target = float(np.log1p(target_rank_internal))
+    return np.abs(log_pred - log_target)
+
+
 def solve_from_clues(
     clues: Sequence[Tuple[str, int] | Tuple[str, int, float]],
     model,
@@ -1031,12 +1069,15 @@ def solve_from_clues(
     (candidate_word, score, avg_rank_error)
     """
     clue_data = build_clue_data(clues, model, candidate_vectors)
+    n = len(candidate_vocab)
 
-    total_loss = np.zeros(len(candidate_vocab), dtype=np.float32)
+    total_loss = np.zeros(n, dtype=np.float32)
 
-    # Candidate score = weighted distance from each clue's implied target similarity.
+    # Loss in log-rank space: penalizes rank error proportionally, regardless
+    # of where candidates sit in the similarity distribution.
     for clue in clue_data:
-        total_loss += clue.weight * np.abs(clue.sims - clue.target_sim)
+        total_loss += clue.weight * rank_space_loss(
+            clue.sims, clue.sorted_sims, clue.observed_rank_internal, n)
 
     clue_words = {clue[0] for clue in clues}
     order = np.argsort(total_loss)
@@ -1055,7 +1096,9 @@ def solve_from_clues(
             rank_errors.append(abs(pred_rank_internal - clue.observed_rank_internal))
 
         avg_rank_error = float(np.mean(rank_errors))
-        score = 1.0 / (1.0 + float(total_loss[idx]))
+        # Normalize by log(n) since log-rank loss has magnitude O(log(n)).
+        log_n = float(np.log1p(n))
+        score = 1.0 / (1.0 + float(total_loss[idx]) / max(log_n, 1.0))
         results.append((candidate, score, avg_rank_error))
 
         if len(results) >= topk:
@@ -1174,13 +1217,13 @@ def print_play_suggestions(
     words = [word for word, _, _ in pool]
     baseline_raw = np.asarray([score for _, score, _ in pool], dtype=np.float32)
     avg_errs = [avg_err for _, _, avg_err in pool]
-    baseline_norm = minmax_normalize(baseline_raw)
+    baseline_norm = zscore_sigmoid_normalize(baseline_raw)
     ml_weight = 0.0
     blended = baseline_norm.copy()
     adjusted = blended.copy()
 
     if use_online_ml:
-        online_vec, confidence = build_online_target_vector(
+        online_vec, confidence, online_learner = build_online_target_vector(
             records=records,
             model=model,
             anchors=anchors,
@@ -1189,10 +1232,47 @@ def print_play_suggestions(
         if online_vec is not None:
             word_to_idx = {word: idx for idx, word in enumerate(candidate_vocab)}
             indices = [word_to_idx[word] for word in words]
-            ml_raw = candidate_vectors[indices] @ online_vec
-            ml_norm = minmax_normalize(ml_raw.astype(np.float32))
+            pool_vectors = candidate_vectors[indices]
+            ml_raw = pool_vectors @ online_vec
+            ml_norm = zscore_sigmoid_normalize(ml_raw.astype(np.float32))
+
+            # Weighted centroid ensemble: blend 75% RLS + 25% centroid for robustness.
+            # The centroid is a simple weighted average of observation vectors (excluding
+            # strongly negative guesses), providing a complementary signal that is less
+            # sensitive to early outliers than the RLS learner.
+            pos_vecs: List[np.ndarray] = []
+            pos_weights: List[float] = []
+            for word_rec, rec in records.items():
+                token = resolve_gensim_token(word_rec, model)
+                if token is None:
+                    continue
+                obs_target, abs_w, _, _ = build_online_observation_target(
+                    rec, anchors, max_external_rank)
+                if obs_target > -0.30:  # include cold but not far
+                    vec = unit_vector(model, token)
+                    pos_vecs.append(vec)
+                    pos_weights.append(abs_w * max(obs_target + 1.0, 0.1))
+            if pos_vecs:
+                w_arr = np.array(pos_weights, dtype=np.float32)
+                centroid = (w_arr[:, None] * np.stack(pos_vecs)).sum(axis=0)
+                c_norm = float(np.linalg.norm(centroid))
+                if c_norm > 1e-9:
+                    centroid_vec = (centroid / c_norm).astype(np.float32)
+                    centroid_raw = pool_vectors @ centroid_vec
+                    centroid_norm = zscore_sigmoid_normalize(centroid_raw)
+                    ml_norm = (0.75 * ml_norm + 0.25 * centroid_norm).astype(np.float32)
+
             ml_weight = ONLINE_ML_MIN_WEIGHT + (ONLINE_ML_MAX_WEIGHT - ONLINE_ML_MIN_WEIGHT) * confidence
             blended = ((1.0 - ml_weight) * baseline_norm + ml_weight * ml_norm).astype(np.float32)
+
+            # Bayesian exploration bonus: boost uncertain directions in early game.
+            # explore_weight decays to 0 as confidence grows, so late game is pure exploitation.
+            explore_weight = max(0.0, 0.25 * (1.0 - confidence))
+            if explore_weight > 0.01:
+                uncertainties = online_learner.candidate_uncertainties(pool_vectors)
+                uncertainty_norm = zscore_sigmoid_normalize(uncertainties)
+                blended = (blended + explore_weight * uncertainty_norm).astype(np.float32)
+
             print()
             print(
                 f"Next {suggestion_count} suggested guesses (hybrid: baseline+online, "
@@ -1210,7 +1290,11 @@ def print_play_suggestions(
         vocab_idx = {word: idx for idx, word in enumerate(candidate_vocab)}
         candidate_indices = np.array([vocab_idx[word] for word in words], dtype=np.int32)
         priors = quality_data.quality_prior[candidate_indices]
-        adjusted = (blended * (QUALITY_PRIOR_BLEND_BASE + QUALITY_PRIOR_BLEND_SPAN * priors)).astype(np.float32)
+        # Apply quality prior in log-odds space for principled separation.
+        blended_clamped = np.clip(blended, 0.01, 0.99)
+        logit = np.log(blended_clamped / (1.0 - blended_clamped))
+        logit_adjusted = logit + QUALITY_PRIOR_LOGIT_STRENGTH * (priors - 0.5)
+        adjusted = (1.0 / (1.0 + np.exp(-logit_adjusted))).astype(np.float32)
         lemma_keys = [str(quality_data.lemmas[idx]) for idx in candidate_indices]
 
     order = np.argsort(-adjusted)
